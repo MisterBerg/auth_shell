@@ -16,6 +16,7 @@
 
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { createHash } from "crypto";
+import { spawn } from "child_process";
 import { join } from "path";
 import {
   ChangeMessageVisibilityCommand,
@@ -698,9 +699,17 @@ async function main(): Promise<void> {
   process.env["npm_config_cache"] = join(STATE_DIR, "npm-cache");
   log(`Agent worker starting (state: ${STATE_DIR}).`);
 
-  let pairing: PairingInfo | undefined;
-  if (args.pairUrl) pairing = await pair(args.pairUrl);
-  else pairing = readPairing();
+  if (args.pairUrl) {
+    await pair(args.pairUrl);
+    // The AWS SDK caches ~/.aws/config on first read, possibly before pairing rewrote it, so carry
+    // on in a fresh process that reads the new profile.
+    const rest = process.argv.slice(2).filter((a, i, all) => a !== "--pair" && all[i - 1] !== "--pair" && !a.startsWith("--pair="));
+    log("Restarting with the new AWS profile...");
+    const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...rest], { stdio: "inherit" });
+    child.on("exit", (code) => process.exit(code ?? 1));
+    return;
+  }
+  const pairing: PairingInfo | undefined = readPairing();
   const profile = args.profile ?? pairing?.profile ?? process.env["AWS_PROFILE"];
   if (profile) process.env["AWS_PROFILE"] = profile;
 
