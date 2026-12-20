@@ -1582,6 +1582,11 @@ const CHANGE_REQUEST_SKILL_TOOLS: AgentSkillToolDefinition[] = [
   },
 ];
 
+// Sent on every run, separately from the system prompt (which a chat instance can replace in its
+// settings), so app-change requests always reach the coding agent.
+const CHANGE_REQUEST_ROUTING_RULE =
+  "When the user asks for a change to the app itself (a new module, a new feature, or a change or fix to how a module works or looks), that's a change request: call use_skill(\"module-core\", \"change-requests\") and follow it. Don't record it as an organizer item, and don't try to build it yourself with other tools.";
+
 const CHANGE_REQUEST_SKILL_PROMPT = [
   "Use this when the user wants the app itself changed: a new module, a change or fix to a module, new behavior, or updated agent instructions. You don't make these changes yourself.",
   "A separate, more capable coding agent takes each submitted request off a queue and implements it completely without asking any questions. It then publishes the change, opens a GitHub PR, and sends a notification to the user's phone. So the request has to stand on its own.",
@@ -1627,7 +1632,7 @@ const MODULE_CORE_SKILLS: AgentSkill[] = [
   },
   {
     id: "change-requests",
-    description: "Request changes to the app itself (new modules, module changes, fixes); a coding agent implements and publishes them.",
+    description: "Request changes to the app itself: new modules, changes or fixes to how a module works. A coding agent implements and publishes them. Use this, not the organizer, for app changes.",
     prompt: CHANGE_REQUEST_SKILL_PROMPT,
     tools: CHANGE_REQUEST_SKILL_TOOLS,
   },
@@ -6816,7 +6821,7 @@ export default function AgentChatModule({ config }: ModuleProps) {
         instanceId: "module-core",
         moduleName: "module-core",
         displayName: "Core",
-        description: "Always-available platform capabilities: workspace inspection, local file/shell/Python/network access, the project asset store, slot/root-config management, and web search.",
+        description: "Always-available platform capabilities: workspace inspection, local file/shell/Python/network access, the project asset store, slot/root-config management, web search, and change requests (asking the coding agent to build or change the app itself).",
         skills: MODULE_CORE_SKILLS,
       }),
       [],
@@ -7848,6 +7853,7 @@ export default function AgentChatModule({ config }: ModuleProps) {
       );
       const contextBits: string[] = [
         systemPrompt,
+        CHANGE_REQUEST_ROUTING_RULE,
         bridge ? `Local runtime: ON (workspace root ${bridgeWorkspaceRoot || "unknown"}).` : "Local runtime: OFF.",
         organizerSummary,
         moduleLines.length > 0
