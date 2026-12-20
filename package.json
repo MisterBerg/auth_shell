@@ -34,6 +34,9 @@
     "bridge:local": "tsx scripts/agent-bridge.ts",
     "agent:log-server": "tsx scripts/agent-log-server.ts",
     "agent:harness": "tsx scripts/agent-harness.ts",
+    "agent:worker": "tsx scripts/agent-worker/index.ts",
+    "agent:enqueue": "tsx scripts/agent-enqueue.ts",
+    "agent:verify": "tsx scripts/agent-verify.ts",
     "seed": "tsx scripts/seed-local.ts",
     "update-locals": "tsx scripts/update-locals.ts",
     "publish:local": "tsx scripts/publish-module.ts --local",
@@ -46,11 +49,15 @@
     "install:agent-runtime": "tsx scripts/manage-agent-runtime.ts install",
     "uninstall:agent-runtime": "tsx scripts/manage-agent-runtime.ts uninstall",
     "provision": "tsx scripts/provision-aws.ts",
+    "provision:agent-queue": "tsx scripts/provision-agent-queue.ts",
     "deploy:shell": "tsx scripts/deploy-shell.ts",
     "kicad:export-board": "tsx scripts/kicad/export-board-viewer.ts"
   },
   "devDependencies": {
-    "tsx": "^4.19.4"
+    "@types/web-push": "^3.6.4",
+    "playwright-core": "^1.66.1",
+    "tsx": "^4.19.4",
+    "web-push": "^4.0.0"
   },
   "dependencies": {
     "@aws-sdk/client-cloudfront": "3.943.0",
@@ -58,6 +65,8 @@
     "@aws-sdk/client-dynamodb": "3.943.0",
     "@aws-sdk/client-iam": "3.943.0",
     "@aws-sdk/client-s3": "3.943.0",
+    "@aws-sdk/client-sqs": "3.943.0",
+    "@aws-sdk/client-ssm": "3.943.0",
     "@aws-sdk/client-sts": "3.943.0",
     "@aws-sdk/credential-providers": "3.943.0",
     "@aws-sdk/lib-dynamodb": "3.943.0"

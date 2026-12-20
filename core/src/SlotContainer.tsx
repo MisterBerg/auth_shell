@@ -27,6 +27,9 @@ export function SlotContainer({ slot, parentConfig, onSlotUpdated, onSlotRemoved
   const [showPicker, setShowPicker] = useState(false);
   const [swapError, setSwapError] = useState<string | undefined>();
   const [isFocused, setIsFocused] = useState(false);
+  // Bumped by the error boundary's Retry button. React.lazy remembers a failed load, so a retry
+  // needs a fresh lazy component.
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const pendingFocusKey = "auth-shell:pending-slot-focus";
 
@@ -68,7 +71,7 @@ export function SlotContainer({ slot, parentConfig, onSlotUpdated, onSlotRemoved
       return { default: Bound };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slot.app.bucket, slot.app.key, slot.app.exportName]);
+  }, [slot.app.bucket, slot.app.key, slot.app.exportName, loadAttempt]);
 
   // Writes the updated parent config to S3, or propagates up through
   // parentSlotCtx if this SlotContainer is itself nested inside another one.
@@ -154,10 +157,19 @@ export function SlotContainer({ slot, parentConfig, onSlotUpdated, onSlotRemoved
     window.dispatchEvent(new Event("shell:navigate"));
   };
 
+  // The boundary keeps a module that fails to load (or throws while rendering) inside its own
+  // slot, so the rest of the project keeps working. Keyed so swapping the module or retrying
+  // starts from a clean state.
   const content = (
-    <React.Suspense fallback={fallback ?? <SlotFallback slotId={slot.slotId} />}>
-      <LazyModule />
-    </React.Suspense>
+    <SlotErrorBoundary
+      key={`${slot.app.bucket}/${slot.app.key}#${loadAttempt}`}
+      slotId={slot.slotId}
+      onRetry={() => setLoadAttempt((n) => n + 1)}
+    >
+      <React.Suspense fallback={fallback ?? <SlotFallback slotId={slot.slotId} />}>
+        <LazyModule />
+      </React.Suspense>
+    </SlotErrorBoundary>
   );
 
   React.useEffect(() => {
@@ -265,6 +277,41 @@ export function SlotContainer({ slot, parentConfig, onSlotUpdated, onSlotRemoved
       </div>
     </SlotContext>
   );
+}
+
+type SlotErrorBoundaryProps = {
+  slotId: string;
+  onRetry: () => void;
+  children: React.ReactNode;
+};
+
+class SlotErrorBoundary extends React.Component<SlotErrorBoundaryProps, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error(`[SlotContainer] Module in slot "${this.props.slotId}" failed:`, error, info);
+  }
+
+  render() {
+    const { error } = this.state;
+    if (!error) return this.props.children;
+    return (
+      <div style={{ padding: "1rem", fontFamily: "monospace", fontSize: "0.8rem", color: "#fca5a5", background: "#0b1120", height: "100%", boxSizing: "border-box", overflow: "auto" }}>
+        <strong>Module in slot "{this.props.slotId}" failed</strong>
+        <pre style={{ marginTop: "0.5rem", whiteSpace: "pre-wrap" }}>{error.message || String(error)}</pre>
+        <button
+          onClick={this.props.onRetry}
+          style={{ marginTop: "0.5rem", padding: "2px 10px", fontSize: "0.75rem", background: "#1f2937", color: "#e5e7eb", border: "1px solid #374151", borderRadius: 4, cursor: "pointer" }}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
 }
 
 function SlotFallback({ slotId }: { slotId: string }) {
