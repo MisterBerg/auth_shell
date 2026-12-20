@@ -28,8 +28,9 @@ import {
 import { IAMClient, PutRolePolicyCommand } from "@aws-sdk/client-iam";
 import { CognitoIdentityClient, GetIdentityPoolRolesCommand } from "@aws-sdk/client-cognito-identity";
 
-const REGION = "us-east-2";
-const IDENTITY_POOL_ID = "us-east-2:56ea9e92-144b-4c7c-993a-efc40288f4c2";
+import { JEFFSPACE_IDENTITY_POOL_ID, REGION } from "./aws-identity.ts";
+
+const IDENTITY_POOL_ID = JEFFSPACE_IDENTITY_POOL_ID;
 
 export const AGENT_QUEUE_NAME = "jeffspace-agent-jobs.fifo";
 
