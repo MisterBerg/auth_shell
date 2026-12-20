@@ -104,7 +104,9 @@ async function main(): Promise<void> {
   for (const file of files) {
     const body = readFileSync(join(DIST_DIR, file));
     const ct = contentType(file);
-    const cacheControl = file === "index.html"
+    // index.html and the service worker must never be cached: browsers only pick up a new
+    // service worker when sw.js itself is fetched fresh.
+    const cacheControl = file === "index.html" || file === "sw.js"
       ? "no-cache, no-store, must-revalidate"
       : "public, max-age=31536000, immutable";
 

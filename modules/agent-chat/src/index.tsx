@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { GetQueueUrlCommand, SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { parse as parseYaml } from "yaml";
@@ -32,6 +33,7 @@ import {
   useAllAgentSkills,
   useRegisterAgentSkills,
   useAllResources,
+  useAwsCredentials,
   useAwsDdbClient,
   useAwsS3Client,
   useEditMode,
@@ -1554,6 +1556,44 @@ const ORGANIZER_SKILL_TOOLS: AgentSkillToolDefinition[] = [
   },
 ];
 
+// Change requests for the app itself go to the agent worker (see AGENT_WORKER_PLAN.md in the repo):
+// a separate coding agent takes each one off an SQS queue, implements it completely, publishes it,
+// opens a GitHub PR and sends a push notification to the phone that submitted it.
+const CHANGE_REQUEST_SKILL_TOOLS: AgentSkillToolDefinition[] = [
+  {
+    type: "function",
+    name: "submit_change_request",
+    description:
+      "Queue a change request for the app itself (new module, module change, fix, instructions update) for the coding agent. " +
+      "Only call this after you've read the final request back to the user and they've explicitly said to submit it.",
+    parameters: {
+      type: "object",
+      properties: {
+        request: {
+          type: "string",
+          description:
+            "The complete request: the user's own description first, as close to their words as possible, then a 'Clarifications' section with everything the conversation established.",
+        },
+      },
+      required: ["request"],
+      additionalProperties: false,
+    },
+    strict: true,
+  },
+];
+
+const CHANGE_REQUEST_SKILL_PROMPT = [
+  "Use this when the user wants the app itself changed: a new module, a change or fix to a module, new behavior, or updated agent instructions. You don't make these changes yourself.",
+  "A separate, more capable coding agent takes each submitted request off a queue and implements it completely without asking any questions. It then publishes the change, opens a GitHub PR, and sends a notification to the user's phone. So the request has to stand on its own.",
+  "",
+  "1. Make sure the request is clear on: what should change and where (which module or modules, or a new module), the behavior the user wants, and what \"working\" looks like. Ask only about what's genuinely unclear from what the user said; if it's already clear, ask nothing. You can use the workspace tools (list_available_modules, list_slot_tree) to name modules correctly.",
+  "2. Write the request: the user's own description first, as close to their words as possible, then a \"Clarifications\" section with everything the conversation established (modules involved, specifics, edge cases, what done looks like). If it continues earlier work, say which feature or PR (the user may give a PR number from a notification). Don't prescribe implementation details the user didn't ask for.",
+  "3. Show the user the full request and ask whether to submit it.",
+  "4. Call submit_change_request only after the user explicitly says yes. Never submit on your own initiative.",
+  "",
+  "After submitting, tell the user it's queued and that a notification will arrive when it's done. There's no status to check in the meantime.",
+].join("\n");
+
 // Platform capabilities that aren't owned by any mountable module — workspace/slot introspection,
 // local-runtime device access, the project's central asset store, slot/root-config management, and
 // web search. Registered under moduleName "module-core" (the real npm package name every module
@@ -1584,6 +1624,12 @@ const MODULE_CORE_SKILLS: AgentSkill[] = [
     description: "Add, remove, or reconfigure slots anywhere in the layout, and root-level settings.",
     prompt: "These tools change the app's structure itself — adding/removing/reconfiguring slots (upsert_slot/upsert_root_slot/remove_slot/remove_root_slot) and root-level settings like title, resources, and theme (update_root_config). This is different from operating on a module's own data once it's already in place; only reach for these when the user is explicitly asking to add, remove, or reconfigure a module in the layout, not when they just want to read or edit what a mounted module already holds. upsert_root_slot creates exactly one top-level slot and nothing else — it does not accept children. To build a multi-level tree under it: first create the root slot with upsert_root_slot, then one upsert_slot(parentSlotPath: [rootSlotId], children: [...]) call — every entry in children, and anything nested inside those (arbitrarily deep), can give its own moduleName instead of a resolved app.bucket/app.key, resolved the same way the call's own top-level moduleName is. So a whole subtree can be populated in that one call; only the root slot itself needs its own separate upsert_root_slot call first. A slot's moduleName must be a real published module (check list_available_modules if unsure) — documentation pages, task items, and similar content are not slots at all; create the one slot for that module once, then use its own skill's tools to populate content inside it.",
     tools: SLOT_MANAGEMENT_SKILL_TOOLS,
+  },
+  {
+    id: "change-requests",
+    description: "Request changes to the app itself (new modules, module changes, fixes); a coding agent implements and publishes them.",
+    prompt: CHANGE_REQUEST_SKILL_PROMPT,
+    tools: CHANGE_REQUEST_SKILL_TOOLS,
   },
   {
     id: "web-search",
@@ -4210,6 +4256,69 @@ function requireModuleAtPath(rootConfig: ModuleConfig, slotPath: string[], modul
   return slot;
 }
 
+const AGENT_QUEUE_REGION = "us-east-2";
+const AGENT_QUEUE_NAME = "jeffspace-agent-jobs.fifo";
+// Public half of the worker's VAPID key pair (the private half is in SSM, used only by the worker).
+const AGENT_WORKER_VAPID_PUBLIC_KEY = "BOMYhQ5usIdUh1PT-MOafSY9McgmFPg-LAPesp5ug-Y1QXt0I17iqNjOneRUD3Z2_59bMMi0KKXvRNm1ZkP6_fU";
+
+function base64UrlToBytes(value: string): Uint8Array<ArrayBuffer> {
+  const base64 = (value + "=".repeat((4 - (value.length % 4)) % 4)).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const bytes = new Uint8Array(new ArrayBuffer(raw.length));
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+function sameBytes(a: ArrayBuffer | null | undefined, b: Uint8Array): boolean {
+  if (!a) return false;
+  const view = new Uint8Array(a);
+  return view.length === b.length && view.every((byte, i) => byte === b[i]);
+}
+
+/**
+ * The browser's push subscription for the agent worker's notifications, creating it if needed.
+ * One subscription per browser, reused for everything; the worker keeps whichever arrived with the
+ * latest job. Returns undefined (and the job is still queued) if push isn't available or allowed.
+ */
+async function currentPushSubscription(): Promise<PushSubscriptionJSON | undefined> {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return undefined;
+  try {
+    const registration = await navigator.serviceWorker.register("/sw.js");
+    await navigator.serviceWorker.ready;
+    const serverKey = base64UrlToBytes(AGENT_WORKER_VAPID_PUBLIC_KEY);
+    let subscription = await registration.pushManager.getSubscription();
+    if (subscription && !sameBytes(subscription.options.applicationServerKey, serverKey)) {
+      await subscription.unsubscribe();
+      subscription = null;
+    }
+    if (!subscription) {
+      if (Notification.permission === "default") await Notification.requestPermission();
+      if (Notification.permission !== "granted") return undefined;
+      subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey });
+    }
+    return subscription.toJSON();
+  } catch (error) {
+    console.warn("[agent-chat] Push subscription unavailable:", error);
+    return undefined;
+  }
+}
+
+async function submitChangeRequest(
+  awsCredentials: ReturnType<typeof useAwsCredentials>,
+  request: string,
+): Promise<{ jobId: string; notifications: boolean }> {
+  const sqs = new SQSClient({ region: AGENT_QUEUE_REGION, credentials: awsCredentials });
+  const pushSubscription = await currentPushSubscription();
+  const { QueueUrl } = await sqs.send(new GetQueueUrlCommand({ QueueName: AGENT_QUEUE_NAME }));
+  const result = await sqs.send(new SendMessageCommand({
+    QueueUrl,
+    MessageGroupId: "jobs",
+    MessageDeduplicationId: crypto.randomUUID(),
+    MessageBody: JSON.stringify({ request, pushSubscription, submittedAt: new Date().toISOString() }),
+  }));
+  return { jobId: result.MessageId ?? "unknown", notifications: Boolean(pushSubscription) };
+}
+
 async function executeTool(args: {
   toolCall: ResponsesApiFunctionCall;
   config: ModuleConfig;
@@ -4219,6 +4328,7 @@ async function executeTool(args: {
   userEmail?: string;
   getS3Client: ReturnType<typeof useAwsS3Client>;
   getDdbClient: ReturnType<typeof useAwsDdbClient>;
+  awsCredentials: ReturnType<typeof useAwsCredentials>;
   assetsTable?: string;
   loadedResources: ReadonlyMap<string, Resource>;
   registryEntries: ModuleRegistryEntry[];
@@ -4234,6 +4344,7 @@ async function executeTool(args: {
     userEmail,
     getS3Client,
     getDdbClient,
+    awsCredentials,
     assetsTable,
     loadedResources,
     registryEntries,
@@ -4242,6 +4353,23 @@ async function executeTool(args: {
   } = args;
 
   switch (toolCall.name) {
+    case "submit_change_request": {
+      const parsed = parseToolArgs<{ request: string }>(toolCall.arguments);
+      const request = parsed.request?.trim();
+      if (!request) throw new Error("submit_change_request needs the request text.");
+      const { jobId, notifications } = await submitChangeRequest(awsCredentials, request);
+      return {
+        output: JSON.stringify({
+          queued: true,
+          jobId,
+          notifications: notifications
+            ? "A push notification will arrive on this device when the job is done."
+            : "Push notifications aren't enabled in this browser, so no notification will arrive here; the result will be a GitHub PR.",
+        }),
+        toolMessage: `Queued change request ${jobId}.`,
+      };
+    }
+
     case "get_workspace_summary": {
       const context = await loadWorkspaceContext(getS3Client, configBucket, configPath, projectId);
       const slots = flattenSlots(context.rootConfig.children);
@@ -6658,6 +6786,7 @@ export default function AgentChatModule({ config }: ModuleProps) {
   const user = useUserProfile();
   const getS3Client = useAwsS3Client();
   const getDdbClient = useAwsDdbClient();
+  const awsCredentials = useAwsCredentials();
   const { assets: assetsTable } = useTableNames();
   const resources = useAllResources();
   const { entries: registryEntries } = useModuleRegistry();
@@ -7148,6 +7277,7 @@ export default function AgentChatModule({ config }: ModuleProps) {
           userEmail: user?.email?.toLowerCase(),
           getS3Client,
       getDdbClient,
+      awsCredentials,
       assetsTable,
       loadedResources: resources,
       registryEntries,
@@ -7612,6 +7742,7 @@ export default function AgentChatModule({ config }: ModuleProps) {
             userEmail: user?.email?.toLowerCase(),
             getS3Client,
             getDdbClient,
+            awsCredentials,
             assetsTable,
             loadedResources: resources,
             registryEntries,
@@ -7779,6 +7910,9 @@ export default function AgentChatModule({ config }: ModuleProps) {
   }
 
   async function handleSend() {
+    // Browsers only show the notification permission prompt reliably during a user gesture, and the
+    // change-request tool runs long after the click. So ask here, once, the first time the user sends.
+    if ("Notification" in window && Notification.permission === "default") void Notification.requestPermission();
     await submitUserPrompt(composer.trim());
   }
 
