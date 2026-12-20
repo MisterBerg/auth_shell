@@ -7,6 +7,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "module-core": path.resolve(__dirname, "../../core/src/index.ts"),
+      "http-device-client": path.resolve(__dirname, "../../shared/http-device-client/src/index.ts"),
     },
   },
   build: {

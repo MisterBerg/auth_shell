@@ -2268,16 +2268,16 @@ function downloadBlob(filename: string, blob: Blob): void {
 }
 
 function artifactArchivePath(testId: string, artifact: ArtifactRef, fieldId?: string | null): string {
-  const area = fieldId ? `typed/${safeFileSegment(fieldId)}` : "supporting";
-  return `evidence/${safeFileSegment(testId)}/${area}/${safeFileSegment(artifact.id)}-${safeFileSegment(artifact.name)}`;
+  const area = fieldId ? `t/${shortArchiveSegment(fieldId, 18)}` : "s";
+  return `e/${shortArchiveSegment(testId, 18)}/${area}/${artifactArchiveFileName(artifact)}`;
 }
 
 function overviewArtifactArchivePath(artifact: ArtifactRef): string {
-  return `overview/${safeFileSegment(artifact.id)}-${safeFileSegment(artifact.name)}`;
+  return `o/${artifactArchiveFileName(artifact)}`;
 }
 
 function instrumentSessionPreviewAssetPath(session: InstrumentSessionRecord, entry: InstrumentSessionEntry, suffix: "chart.svg" | "waveform.csv"): string {
-  return `instrument-sessions/${safeFileSegment(session.testId)}/${safeFileSegment(session.id)}/${safeFileSegment(entry.id)}-${suffix}`;
+  return `i/${shortArchiveSegment(session.testId, 18)}/${shortArchiveSegment(session.id, 16)}/${shortArchiveSegment(entry.id, 16)}-${suffix}`;
 }
 
 function buildWaveformPreviewCsv(preview: NonNullable<InstrumentSessionEntry["preview"]>): string {
@@ -2556,7 +2556,7 @@ function resolveInstrumentExecutionScript(scope: InstrumentScopeDefinition, scri
 }
 
 function getInstrumentSessionArchivePath(session: InstrumentSessionRecord, artifact: ArtifactRef): string {
-  return `instrument-sessions/${safeFileSegment(session.testId)}/${safeFileSegment(session.id)}/${safeFileSegment(artifact.id)}-${safeFileSegment(artifact.name)}`;
+  return `i/${shortArchiveSegment(session.testId, 18)}/${shortArchiveSegment(session.id, 16)}/${artifactArchiveFileName(artifact)}`;
 }
 
 // run.instrumentSessions is not stored in chronological order: saveInstrumentSession (see its
@@ -3386,6 +3386,36 @@ function safeFileSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "file";
 }
 
+function shortArchiveSegment(value: string, maxLength = 24): string {
+  const segment = safeFileSegment(value).replace(/^(artifact|instrument-session|session-entry)-/i, "");
+  return segment.length > maxLength ? segment.slice(0, maxLength).replace(/[-_.]+$/g, "") : segment;
+}
+
+function artifactArchiveExtension(artifact: ArtifactRef): string {
+  const nameExtension = artifact.name.match(/\.([a-zA-Z0-9]{1,10})$/)?.[0];
+  if (nameExtension) return nameExtension.toLowerCase();
+  const contentType = (artifact.contentType ?? "").toLowerCase();
+  if (contentType.includes("png")) return ".png";
+  if (contentType.includes("jpeg") || contentType.includes("jpg")) return ".jpg";
+  if (contentType.includes("bmp")) return ".bmp";
+  if (contentType.includes("svg")) return ".svg";
+  if (contentType.includes("csv")) return ".csv";
+  if (contentType.includes("pdf")) return ".pdf";
+  if (contentType.includes("mp4")) return ".mp4";
+  if (contentType.includes("quicktime")) return ".mov";
+  if (contentType.includes("text/plain")) return ".txt";
+  if (contentType.includes("json")) return ".json";
+  return ".bin";
+}
+
+function artifactArchiveFileName(artifact: ArtifactRef): string {
+  return `${shortArchiveSegment(artifact.id, 20)}${artifactArchiveExtension(artifact)}`;
+}
+
+function testDetailArchivePath(testId: string): string {
+  return `t/${shortArchiveSegment(testId, 24)}.html`;
+}
+
 let crcTable: Uint32Array | null = null;
 
 function getCrcTable(): Uint32Array {
@@ -3482,7 +3512,7 @@ function generateReportPages(
   const details: Record<string, string> = {};
   const assets: Record<string, { content: string; contentType: string }> = {};
   const inlineAssets = options.inlineAssets;
-  const detailHref = options.detailHref ?? ((test: ResolvedTest) => `tests/${safeFileSegment(test.id)}.html`);
+  const detailHref = options.detailHref ?? ((test: ResolvedTest) => testDetailArchivePath(test.id));
   const artifactHref = options.artifactHref ?? ((context: ReportArtifactContext) => `s3://${context.artifact.bucket}/${context.artifact.key}`);
   const instrumentSessionArtifactHref = options.instrumentSessionArtifactHref
     ?? ((context: ReportInstrumentSessionArtifactContext) => `s3://${context.artifact.bucket}/${context.artifact.key}`);
@@ -5658,7 +5688,7 @@ function TestManagerInner({ config }: ModuleProps) {
     const programTitle = getProgramTitle(definition, config);
     const files: Record<string, ZipFileContent> = {
       "report.html": wrapReportHtmlDocument(`${programTitle} Report`, zipPages.summary),
-      ...Object.fromEntries(Object.entries(zipPages.details).map(([testId, content]) => [`tests/${safeFileSegment(testId)}.html`, wrapReportHtmlDocument(`${programTitle} - ${testId}`, content)])),
+      ...Object.fromEntries(Object.entries(zipPages.details).map(([testId, content]) => [testDetailArchivePath(testId), wrapReportHtmlDocument(`${programTitle} - ${testId}`, content)])),
       ...Object.fromEntries(Object.entries(zipPages.assets).map(([path, asset]) => [path, asset.content])),
       "definition.yaml": activeRun.definitionSnapshot ?? definition.sourceText,
       "workspace.json": JSON.stringify(workspace, null, 2),
@@ -6703,7 +6733,6 @@ export async function onExport(ctx: ExportContext): Promise<void> {
     const testsById = new Map(allTests.map((test) => [test.id, test] as const));
     const workspace = pruneWorkspaceArtifacts(normalizedWorkspace, definition, testsById);
     if (workspace !== normalizedWorkspace) {
-      await writeText(ctx.s3Client as S3Client, storage.bucket, storage.resultsKey, JSON.stringify(workspace, null, 2), "application/json");
       await writeText(ctx.s3Client as S3Client, storage.bucket, `${exportPrefix}workspace.json`, JSON.stringify(workspace, null, 2), "application/json");
     }
     const activeRun = await resolveRunWaveformPoints(ctx.s3Client as S3Client, getActiveRun(workspace));
@@ -6711,12 +6740,13 @@ export async function onExport(ctx: ExportContext): Promise<void> {
     const tests = allTests.filter((test) => !excludedIds.has(test.id));
     const pages = generateReportPages(definition, activeRun, tests, {
       artifactHref: ({ test, fieldId, artifact }) => `../${artifactArchivePath(test.id, artifact, fieldId)}`,
+      instrumentSessionArtifactHref: ({ session, artifact }) => `../${getInstrumentSessionArchivePath(session, artifact)}`,
       overviewArtifactHref: (artifact) => overviewArtifactArchivePath(artifact),
     });
     const programTitle = getProgramTitle(definition, ctx.config);
     await writeText(ctx.s3Client as S3Client, storage.bucket, `${exportPrefix}report.html`, wrapReportHtmlDocument(`${programTitle} Report`, pages.summary), "text/html;charset=utf-8");
     for (const [testId, detail] of Object.entries(pages.details)) {
-      await writeText(ctx.s3Client as S3Client, storage.bucket, `${exportPrefix}tests/${testId}.html`, wrapReportHtmlDocument(`${programTitle} - ${testId}`, detail), "text/html;charset=utf-8");
+      await writeText(ctx.s3Client as S3Client, storage.bucket, `${exportPrefix}${testDetailArchivePath(testId)}`, wrapReportHtmlDocument(`${programTitle} - ${testId}`, detail), "text/html;charset=utf-8");
     }
     for (const [path, asset] of Object.entries(pages.assets)) {
       await writeText(ctx.s3Client as S3Client, storage.bucket, `${exportPrefix}${path}`, asset.content, asset.contentType);
