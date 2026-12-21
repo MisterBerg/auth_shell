@@ -7,13 +7,14 @@
     "displayName": "Agent Chat",
     "category": "component",
     "pickerGroup": "Tools",
-    "description": "Browser chat module powered by a user-supplied OpenAI API key."
+    "description": "Browser chat module powered by an OpenAI API key shared account-wide via Systems Manager Parameter Store."
   },
   "scripts": {
     "build": "tsc -b && vite build",
     "dev": "vite"
   },
   "dependencies": {
+    "@aws-sdk/client-ssm": "3.943.0",
     "module-core": "*",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

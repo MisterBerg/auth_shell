@@ -51,6 +51,17 @@ export function jeffspaceBrowserPolicy(accountId: string) {
           `arn:aws:dynamodb:${REGION}:${accountId}:table/jeffspace-*/index/*`,
         ],
       },
+      {
+        // Account-wide OpenAI API key shared by every agent chat instance (modules/agent-chat).
+        // SecureString with the AWS-managed aws/ssm KMS key, whose key policy already allows
+        // same-account use through SSM, so no explicit kms:* grant is needed.
+        Sid: "JeffspaceAgentChatKey",
+        Effect: "Allow",
+        Action: ["ssm:GetParameter", "ssm:PutParameter", "ssm:DeleteParameter"],
+        Resource: [
+          `arn:aws:ssm:${REGION}:${accountId}:parameter/jeffspace/agent-chat/*`,
+        ],
+      },
     ],
   };
 }
