@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { DeleteParameterCommand, GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { parse as parseYaml } from "yaml";
@@ -18,6 +19,7 @@ import type {
   AgentModuleSkills,
   AgentSkill,
   AgentSkillToolDefinition,
+  AwsCredentials,
 } from "module-core";
 import {
   buildAssetVersionKey,
@@ -32,6 +34,7 @@ import {
   useAllAgentSkills,
   useRegisterAgentSkills,
   useAllResources,
+  useAwsCredentials,
   useAwsDdbClient,
   useAwsS3Client,
   useEditMode,
@@ -3920,8 +3923,95 @@ async function createOpenAiResponse(args: {
 }
 
 function maskKey(value: string): string {
-  if (value.length < 10) return "Saved locally";
+  if (value.length < 10) return "Saved in AWS";
   return `${value.slice(0, 7)}...${value.slice(-4)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Shared OpenAI API key — one account-wide SSM Parameter Store value.
+// Every agent chat instance on every machine reads the same SecureString parameter with the
+// signed-in user's Cognito credentials, so the key is entered once instead of per browser/module.
+// ---------------------------------------------------------------------------
+
+const SHARED_API_KEY_PARAMETER = "/jeffspace/agent-chat/openai-api-key";
+const SHARED_API_KEY_REGION = "us-east-2";
+const SHARED_API_KEY_CHANGED_EVENT = "jeffspace:agent-chat:shared-api-key-changed";
+
+type SharedApiKeyCredentials = () => Promise<AwsCredentials>;
+
+// One in-flight/settled read shared by every chat instance on the page.
+let sharedApiKeyRead: Promise<string> | null = null;
+
+function createSharedKeySsmClient(credentials: SharedApiKeyCredentials) {
+  return new SSMClient({ region: SHARED_API_KEY_REGION, credentials });
+}
+
+function describeSharedKeyError(error: unknown, action: "read" | "save" | "remove"): string {
+  const name = (error as { name?: string })?.name ?? "";
+  const message = (error as Error)?.message || String(error);
+  if (name === "AccessDeniedException" || /not authorized|AccessDenied/i.test(message)) {
+    return `Could not ${action} the shared API key: the signed-in AWS role lacks ssm:GetParameter/PutParameter/DeleteParameter on parameter ${SHARED_API_KEY_PARAMETER}. Add the "JeffspaceAgentChatKey" statement from scripts/provision-aws.ts to the Cognito authenticated role's JeffspaceAccess policy.`;
+  }
+  return `Could not ${action} the shared API key in AWS Parameter Store: ${message}`;
+}
+
+/** Reads the shared key. Resolves "" when the parameter has not been created yet. */
+function readSharedApiKey(credentials: SharedApiKeyCredentials, force = false): Promise<string> {
+  if (!sharedApiKeyRead || force) {
+    const read = (async () => {
+      try {
+        const result = await createSharedKeySsmClient(credentials).send(new GetParameterCommand({
+          Name: SHARED_API_KEY_PARAMETER,
+          WithDecryption: true,
+        }));
+        return result.Parameter?.Value?.trim() ?? "";
+      } catch (error) {
+        if ((error as { name?: string })?.name === "ParameterNotFound") return "";
+        throw new Error(describeSharedKeyError(error, "read"));
+      }
+    })();
+    // Failed reads are not cached so the next instance/retry tries AWS again.
+    read.catch(() => {
+      if (sharedApiKeyRead === read) sharedApiKeyRead = null;
+    });
+    sharedApiKeyRead = read;
+  }
+  return sharedApiKeyRead;
+}
+
+function publishSharedApiKey(value: string) {
+  sharedApiKeyRead = Promise.resolve(value);
+  try {
+    window.dispatchEvent(new CustomEvent<string>(SHARED_API_KEY_CHANGED_EVENT, { detail: value }));
+  } catch {
+    // Non-browser environments have nothing to notify.
+  }
+}
+
+async function writeSharedApiKey(credentials: SharedApiKeyCredentials, value: string): Promise<void> {
+  try {
+    await createSharedKeySsmClient(credentials).send(new PutParameterCommand({
+      Name: SHARED_API_KEY_PARAMETER,
+      Value: value,
+      Type: "SecureString",
+      Overwrite: true,
+      Description: "OpenAI API key shared by every Jeffspace agent chat instance",
+    }));
+  } catch (error) {
+    throw new Error(describeSharedKeyError(error, "save"));
+  }
+  publishSharedApiKey(value);
+}
+
+async function deleteSharedApiKey(credentials: SharedApiKeyCredentials): Promise<void> {
+  try {
+    await createSharedKeySsmClient(credentials).send(new DeleteParameterCommand({ Name: SHARED_API_KEY_PARAMETER }));
+  } catch (error) {
+    if ((error as { name?: string })?.name !== "ParameterNotFound") {
+      throw new Error(describeSharedKeyError(error, "remove"));
+    }
+  }
+  publishSharedApiKey("");
 }
 
 function maskBridgeToken(value: string): string {
@@ -6658,6 +6748,7 @@ export default function AgentChatModule({ config }: ModuleProps) {
   const user = useUserProfile();
   const getS3Client = useAwsS3Client();
   const getDdbClient = useAwsDdbClient();
+  const getAwsCredentials = useAwsCredentials();
   const { assets: assetsTable } = useTableNames();
   const resources = useAllResources();
   const { entries: registryEntries } = useModuleRegistry();
@@ -6752,6 +6843,8 @@ export default function AgentChatModule({ config }: ModuleProps) {
   const [warmSkills, setWarmSkills] = useState<WarmSkillEntry[]>([]);
   const [hydratedSessionKey, setHydratedSessionKey] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<string | undefined>();
+  const [apiKeyStatus, setApiKeyStatus] = useState<"loading" | "ready" | "missing" | "error">("loading");
+  const [apiKeySaving, setApiKeySaving] = useState(false);
   const [saveError, setSaveError] = useState<string | undefined>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [metaDraft, setMetaDraft] = useState<Required<ChatMeta>>({
@@ -6770,11 +6863,53 @@ export default function AgentChatModule({ config }: ModuleProps) {
     warmSkills: WarmSkillEntry[];
   }>({ messages: [], pendingContinuation: null, warmSkills: [] });
 
+  // The OpenAI key lives in one account-wide SSM parameter (see SHARED_API_KEY_PARAMETER), so every
+  // chat instance on every machine picks it up without per-browser setup. A key left in this
+  // browser's localStorage by older builds (storageKey) is only used as a migration aid: it prefills
+  // the settings field so it can be saved to AWS once, and covers a failed AWS read meanwhile.
   useEffect(() => {
-    const stored = safeReadLocalStorage(storageKey);
-    setApiKey(stored);
-    setDraftApiKey(stored);
-  }, [storageKey]);
+    let cancelled = false;
+    const legacyKey = safeReadLocalStorage(storageKey).trim();
+    setApiKeyStatus("loading");
+    setConnectionError(undefined);
+    readSharedApiKey(getAwsCredentials)
+      .then((sharedKey) => {
+        if (cancelled) return;
+        if (sharedKey) {
+          setApiKey(sharedKey);
+          setDraftApiKey(sharedKey);
+          setApiKeyStatus("ready");
+          if (legacyKey) safeWriteLocalStorage(storageKey, "");
+        } else {
+          setApiKey("");
+          setDraftApiKey(legacyKey);
+          setApiKeyStatus("missing");
+          if (legacyKey) {
+            setConnectionError("A key saved only in this browser was found. Click \"Save to AWS\" to share it with every agent chat.");
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setApiKey(legacyKey);
+        setDraftApiKey(legacyKey);
+        setApiKeyStatus("error");
+        setConnectionError((error as Error).message);
+      });
+
+    function handleSharedKeyChanged(event: Event) {
+      const value = (event as CustomEvent<string>).detail ?? "";
+      setApiKey(value);
+      setDraftApiKey(value);
+      setApiKeyStatus(value ? "ready" : "missing");
+      setConnectionError(undefined);
+    }
+    window.addEventListener(SHARED_API_KEY_CHANGED_EVENT, handleSharedKeyChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SHARED_API_KEY_CHANGED_EVENT, handleSharedKeyChanged);
+    };
+  }, [storageKey, getAwsCredentials]);
 
   useEffect(() => {
     setHydratedSessionKey(null);
@@ -7047,7 +7182,9 @@ export default function AgentChatModule({ config }: ModuleProps) {
     }
   }
 
-  const connectionLabel = apiKey ? maskKey(apiKey) : "Not connected";
+  const connectionLabel = apiKeyStatus === "loading"
+    ? "Loading key from AWS..."
+    : apiKey ? maskKey(apiKey) : "Not connected";
   const activeBridge = localRuntimeEnabled && bridgeUrl.trim()
     ? { url: bridgeUrl.trim(), token: bridgeToken.trim() || undefined }
     : null;
@@ -7256,15 +7393,50 @@ export default function AgentChatModule({ config }: ModuleProps) {
       setConnectionError("Enter an OpenAI API key to enable chat.");
       return;
     }
-    safeWriteLocalStorage(storageKey, trimmed);
-    setApiKey(trimmed);
+    setApiKeySaving(true);
+    try {
+      await writeSharedApiKey(getAwsCredentials, trimmed);
+      safeWriteLocalStorage(storageKey, "");
+      setApiKey(trimmed);
+      setApiKeyStatus("ready");
+    } catch (error) {
+      setConnectionError((error as Error).message);
+    } finally {
+      setApiKeySaving(false);
+    }
   }
 
-  function handleDisconnect() {
-    safeWriteLocalStorage(storageKey, "");
-    setApiKey("");
-    setDraftApiKey("");
+  async function handleDisconnect() {
     setConnectionError(undefined);
+    if (!window.confirm("Remove the shared OpenAI API key from AWS? Every agent chat on every machine will lose access until a key is saved again.")) {
+      return;
+    }
+    setApiKeySaving(true);
+    try {
+      await deleteSharedApiKey(getAwsCredentials);
+      safeWriteLocalStorage(storageKey, "");
+      setApiKey("");
+      setDraftApiKey("");
+      setApiKeyStatus("missing");
+    } catch (error) {
+      setConnectionError((error as Error).message);
+    } finally {
+      setApiKeySaving(false);
+    }
+  }
+
+  async function handleReloadSharedKey() {
+    setConnectionError(undefined);
+    setApiKeyStatus("loading");
+    try {
+      const sharedKey = await readSharedApiKey(getAwsCredentials, true);
+      setApiKey(sharedKey);
+      setDraftApiKey(sharedKey);
+      setApiKeyStatus(sharedKey ? "ready" : "missing");
+    } catch (error) {
+      setApiKeyStatus("error");
+      setConnectionError((error as Error).message);
+    }
   }
 
   async function handleSaveBridge() {
@@ -8317,17 +8489,20 @@ export default function AgentChatModule({ config }: ModuleProps) {
                 type="password"
                 style={{ ...inputStyle, flex: "1 1 280px" }}
               />
-              <button onClick={handleConnect} style={primaryButtonStyle}>
-                Save Locally
+              <button onClick={() => void handleConnect()} style={primaryButtonStyle} disabled={apiKeySaving}>
+                {apiKeySaving ? "Saving..." : "Save to AWS"}
               </button>
-              {apiKey && (
-                <button onClick={handleDisconnect} style={dangerButtonStyle}>
-                  Forget Key
+              <button onClick={() => void handleReloadSharedKey()} style={ghostButtonStyle} disabled={apiKeySaving || apiKeyStatus === "loading"}>
+                Reload
+              </button>
+              {apiKey && apiKeyStatus === "ready" && (
+                <button onClick={() => void handleDisconnect()} style={dangerButtonStyle} disabled={apiKeySaving}>
+                  Remove from AWS
                 </button>
               )}
             </div>
             <div style={{ fontSize: "0.72rem", color: C.muted }}>
-              Stored only in this browser for this project/module instance. It is not written into shared project config.
+              Shared by every agent chat on every machine: stored once as an encrypted AWS Systems Manager parameter ({SHARED_API_KEY_PARAMETER}) and read with your signed-in AWS session. It is not written into project config or this browser.
             </div>
             {connectionError && <div style={{ fontSize: "0.74rem", color: C.danger }}>{connectionError}</div>}
           </div>
@@ -8518,7 +8693,9 @@ export default function AgentChatModule({ config }: ModuleProps) {
       <div style={{ borderTop: `1px solid ${C.border}`, background: C.panel, padding: "0.85rem" }}>
         {!apiKey && (
           <div style={{ marginBottom: "0.65rem", fontSize: "0.76rem", color: C.warning }}>
-            Open Settings and add an OpenAI API key before sending messages.
+            {apiKeyStatus === "loading"
+              ? "Loading the shared OpenAI API key from AWS..."
+              : "Open Settings and save an OpenAI API key to AWS before sending messages."}
           </div>
         )}
         {continuationPending && (

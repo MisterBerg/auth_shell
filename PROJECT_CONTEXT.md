@@ -561,6 +561,7 @@ Document Viewer first asset behavior:
 
 - Branch for this design work: `central-data-store`
 - Current auth model depends on Cognito Identity Pool claim-based authorization
+- The Chat Agent's OpenAI API key is one account-wide SSM Parameter Store SecureString, `/jeffspace/agent-chat/openai-api-key` (us-east-2), read/written by the browser with the signed-in Cognito credentials. Every Chat Agent instance on every PC shares it; Settings → "Save to AWS" sets it once. The Cognito authenticated role needs the `JeffspaceAgentChatKey` statement (`ssm:GetParameter/PutParameter/DeleteParameter` on `parameter/jeffspace/agent-chat/*`) from `scripts/provision-aws.ts`
 - Cloud publish and shell deploy were successfully run before this handoff
 - This file is intended to be the source of truth for the next PC/session so the original shared-local-data intent is not lost again
 
