@@ -691,6 +691,13 @@ async function handleMessage(message: Message): Promise<void> {
 // Main
 // ---------------------------------------------------------------------------
 
+/** Replaces this process with a fresh copy (without --pair), which re-reads AWS config and credentials. */
+function restartSelf(): void {
+  const rest = process.argv.slice(2).filter((a, i, all) => a !== "--pair" && all[i - 1] !== "--pair" && !a.startsWith("--pair="));
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...rest], { stdio: "inherit" });
+  child.on("exit", (code) => process.exit(code ?? 1));
+}
+
 async function main(): Promise<void> {
   ensureDir(STATE_DIR);
   setLogFile(join(STATE_DIR, "worker.log"));
@@ -703,10 +710,8 @@ async function main(): Promise<void> {
     await pair(args.pairUrl);
     // The AWS SDK caches ~/.aws/config on first read, possibly before pairing rewrote it, so carry
     // on in a fresh process that reads the new profile.
-    const rest = process.argv.slice(2).filter((a, i, all) => a !== "--pair" && all[i - 1] !== "--pair" && !a.startsWith("--pair="));
     log("Restarting with the new AWS profile...");
-    const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...rest], { stdio: "inherit" });
-    child.on("exit", (code) => process.exit(code ?? 1));
+    restartSelf();
     return;
   }
   const pairing: PairingInfo | undefined = readPairing();
@@ -729,13 +734,22 @@ async function main(): Promise<void> {
   queueUrl = (await sqs.send(new GetQueueUrlCommand({ QueueName: QUEUE_NAME }))).QueueUrl!;
   log(`Waiting for jobs on ${QUEUE_NAME}${args.skipPublish ? " (publishing disabled)" : ""}...`);
 
+  let receiveFailures = 0;
   for (;;) {
     await checkPairingExpiry(pairing);
     let message: Message | undefined;
     try {
       message = await receive();
+      receiveFailures = 0;
     } catch (err) {
+      receiveFailures++;
       log(`Queue receive failed: ${(err as Error).message}; retrying in 1 min.`);
+      if (receiveFailures >= 3) {
+        // The AWS SDK can keep returning a cached credential failure; a fresh process recovers.
+        log("Three failures in a row; restarting the worker in a fresh process.");
+        restartSelf();
+        return;
+      }
       await sleep(60_000);
       continue;
     }

@@ -59,6 +59,7 @@ export async function pair(url: string): Promise<PairingInfo> {
   const headerRef = `@<HOME>/.aws/agent-access.header`;
   if (home.includes(" ")) block = block.replace(headerRef, `"@${home}/.aws/agent-access.header"`);
   block = block.replace(/<HOME>/g, home).trim() + "\n";
+  block = withCurlTimeout(block);
 
   const configPath = join(awsDir, "config");
   const existing = existsSync(configPath) ? readFileSync(configPath, "utf-8") : "";
@@ -73,6 +74,14 @@ export async function pair(url: string): Promise<PairingInfo> {
   writeFileSync(join(ensureDir(STATE_DIR), "pairing.json"), JSON.stringify(info, null, 2));
   log(`Paired: AWS profile "${info.profile}" is valid until ${info.expires}.`);
   return info;
+}
+
+/**
+ * The pairing service's credential_process is a plain curl with no timeout. A request that hangs
+ * (a network blip, the machine sleeping) would block every AWS call in the worker forever, so cap it.
+ */
+export function withCurlTimeout(config: string): string {
+  return config.replace(/(credential_process\s*=\s*curl)(?![^\n]*--max-time)/, "$1 --max-time 30");
 }
 
 /** Removes any existing [profile <name>] section (up to the next section) and appends `block`. */
