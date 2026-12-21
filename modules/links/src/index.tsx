@@ -245,6 +245,7 @@ export default function LinksModule({ config }: ModuleProps) {
                   target="_blank"
                   rel="noreferrer"
                   style={linkControlStyle}
+                  title={normalizeUrl(link.url)}
                 >
                   {link.text}
                 </a>
