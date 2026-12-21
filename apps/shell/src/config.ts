@@ -19,7 +19,7 @@ export type AppConfig = {
 
 export const CONFIG: AppConfig = {
   region: "us-east-2",
-  identityPoolId: "us-east-2:56ea9e92-144b-4c7c-993a-efc40288f4c2",
+  identityPoolId: "us-east-2:dabe3d83-3a71-47d5-9521-22d32941e660",
   googleClientId:
     "521862731900-p550uliqjs8r7jtgao1mlbj62smjjvrf.apps.googleusercontent.com",
   shellCoreBundle: {

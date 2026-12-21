@@ -62,6 +62,7 @@ import {
   GetIdentityPoolRolesCommand,
 } from "@aws-sdk/client-cognito-identity";
 import { STSClient, GetCallerIdentityCommand } from "@aws-sdk/client-sts";
+import { JEFFSPACE_IDENTITY_POOL_ID, jeffspaceBrowserPolicy } from "./aws-identity.ts";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -71,7 +72,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
 
 const REGION = "us-east-2";
-const IDENTITY_POOL_ID = "us-east-2:56ea9e92-144b-4c7c-993a-efc40288f4c2";
+const IDENTITY_POOL_ID = JEFFSPACE_IDENTITY_POOL_ID;
 
 const BUCKETS = {
   modules:  "jeffspace-modules",
@@ -277,52 +278,7 @@ async function updateCognitoRolePolicy(accountId: string): Promise<void> {
 }
 
 function buildRolePolicy(accountId: string) {
-  return {
-    Version: "2012-10-17",
-    Statement: [
-      {
-        Sid: "JeffspaceS3Access",
-        Effect: "Allow",
-        Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:HeadObject"],
-        Resource: [
-          `arn:aws:s3:::${BUCKETS.modules}/*`,
-          `arn:aws:s3:::${BUCKETS.registry}/*`,
-        ],
-      },
-      {
-        Sid: "JeffspaceS3List",
-        Effect: "Allow",
-        Action: ["s3:ListBucket"],
-        Resource: [
-          `arn:aws:s3:::${BUCKETS.modules}`,
-          `arn:aws:s3:::${BUCKETS.registry}`,
-        ],
-      },
-      {
-        Sid: "JeffspaceDynamoAccess",
-        Effect: "Allow",
-        Action: [
-          "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem",
-          "dynamodb:Query", "dynamodb:Scan", "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem",
-        ],
-        Resource: [
-          `arn:aws:dynamodb:${REGION}:${accountId}:table/jeffspace-*`,
-          `arn:aws:dynamodb:${REGION}:${accountId}:table/jeffspace-*/index/*`,
-        ],
-      },
-      {
-        // Account-wide OpenAI API key shared by every agent chat instance (modules/agent-chat).
-        // SecureString with the AWS-managed aws/ssm KMS key, whose key policy already allows
-        // same-account use through SSM, so no explicit kms:* grant is needed.
-        Sid: "JeffspaceAgentChatKey",
-        Effect: "Allow",
-        Action: ["ssm:GetParameter", "ssm:PutParameter", "ssm:DeleteParameter"],
-        Resource: [
-          `arn:aws:ssm:${REGION}:${accountId}:parameter/jeffspace/agent-chat/*`,
-        ],
-      },
-    ],
-  };
+  return jeffspaceBrowserPolicy(accountId);
 }
 
 function printManualPolicy(accountId: string): void {
